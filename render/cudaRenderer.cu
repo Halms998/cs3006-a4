@@ -379,52 +379,94 @@ shadePixel(int circleIndex, float2 pixelCenter, float3 p, float4* imagePtr) {
     // END SHOULD-BE-ATOMIC REGION
 }
 
-// kernelRenderCircles -- (CUDA device code)
+// kernelRenderTiles -- (CUDA device code)
 //
-// Each thread renders a circle.  Since there is no protection to
-// ensure order of update or mutual exclusion on the output image, the
-// resulting image will be incorrect.
-__global__ void kernelRenderCircles() {
+// One 16x16 block owns one 16x16 tile of pixels; one thread owns one pixel.
+// Circles are processed in batches of 256 in index order. Per batch:
+//   1. each thread tests one circle against this tile (flag 0/1)
+//   2. a shared-memory prefix scan of the flags compacts the overlapping
+//      circles into s_idx/s_pos while keeping index order
+//   3. each thread shades ITS OWN pixel with the compacted circles, in order
+// Order is kept because circles are visited in index order by every pixel.
+// Atomicity is kept because only one thread ever reads or writes a pixel.
+#define TILE 16
+#define BLOCK_SIZE (TILE * TILE)
 
-    int index = blockIdx.x * blockDim.x + threadIdx.x;
+__global__ void kernelRenderTiles() {
 
-    if (index >= cuConstRendererParams.numCircles)
-        return;
+    __shared__ int    s_flag[BLOCK_SIZE];   // flags, then inclusive scan
+    __shared__ int    s_idx[BLOCK_SIZE];    // compacted circle indices
+    __shared__ float3 s_pos[BLOCK_SIZE];    // compacted circle positions
 
-    int index3 = 3 * index;
+    const int W = cuConstRendererParams.imageWidth;
+    const int H = cuConstRendererParams.imageHeight;
+    const int numCircles = cuConstRendererParams.numCircles;
 
-    // read position and radius
-    float3 p = *(float3*)(&cuConstRendererParams.position[index3]);
-    float  rad = cuConstRendererParams.radius[index];
+    const int tid = threadIdx.y * TILE + threadIdx.x;
+    const int px = blockIdx.x * TILE + threadIdx.x;
+    const int py = blockIdx.y * TILE + threadIdx.y;
+    const bool inImage = (px < W && py < H);   // threads outside still join __syncthreads
 
-    // compute the bounding box of the circle. The bound is in integer
-    // screen coordinates, so it's clamped to the edges of the screen.
-    short imageWidth = cuConstRendererParams.imageWidth;
-    short imageHeight = cuConstRendererParams.imageHeight;
-    short minX = static_cast<short>(imageWidth * (p.x - rad));
-    short maxX = static_cast<short>(imageWidth * (p.x + rad)) + 1;
-    short minY = static_cast<short>(imageHeight * (p.y - rad));
-    short maxY = static_cast<short>(imageHeight * (p.y + rad)) + 1;
+    const float invW = 1.f / W;
+    const float invH = 1.f / H;
 
-    // a bunch of clamps.  Is there a CUDA built-in for this?
-    short screenMinX = (minX > 0) ? ((minX < imageWidth) ? minX : imageWidth) : 0;
-    short screenMaxX = (maxX > 0) ? ((maxX < imageWidth) ? maxX : imageWidth) : 0;
-    short screenMinY = (minY > 0) ? ((minY < imageHeight) ? minY : imageHeight) : 0;
-    short screenMaxY = (maxY > 0) ? ((maxY < imageHeight) ? maxY : imageHeight) : 0;
+    // this block's tile in normalised coordinates
+    const float boxL = (blockIdx.x * TILE) * invW;
+    const float boxR = (blockIdx.x * TILE + TILE) * invW;
+    const float boxB = (blockIdx.y * TILE) * invH;
+    const float boxT = (blockIdx.y * TILE + TILE) * invH;
 
-    float invWidth = 1.f / imageWidth;
-    float invHeight = 1.f / imageHeight;
+    float2 pixelCenter = make_float2(invW * (static_cast<float>(px) + 0.5f),
+                                     invH * (static_cast<float>(py) + 0.5f));
 
-    // for all pixels in the bonding box
-    for (int pixelY=screenMinY; pixelY<screenMaxY; pixelY++) {
-        float4* imgPtr = (float4*)(&cuConstRendererParams.imageData[4 * (pixelY * imageWidth + screenMinX)]);
-        for (int pixelX=screenMinX; pixelX<screenMaxX; pixelX++) {
-            float2 pixelCenterNorm = make_float2(invWidth * (static_cast<float>(pixelX) + 0.5f),
-                                                 invHeight * (static_cast<float>(pixelY) + 0.5f));
-            shadePixel(index, pixelCenterNorm, p, imgPtr);
-            imgPtr++;
-        }
+    // keep the pixel in a register for the whole run
+    float4* imgPtr = nullptr;
+    float4 color = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (inImage) {
+        imgPtr = (float4*)(&cuConstRendererParams.imageData[4 * (py * W + px)]);
+        color = *imgPtr;
     }
+
+    for (int base = 0; base < numCircles; base += BLOCK_SIZE) {
+
+        // 1. flag whether my circle overlaps this tile (conservative test)
+        int c = base + tid;
+        int flag = 0;
+        float3 p = make_float3(0.f, 0.f, 0.f);
+        if (c < numCircles) {
+            p = *(float3*)(&cuConstRendererParams.position[3 * c]);
+            float rad = cuConstRendererParams.radius[c];
+            flag = (p.x + rad >= boxL && p.x - rad <= boxR &&
+                    p.y + rad >= boxB && p.y - rad <= boxT) ? 1 : 0;
+        }
+
+        // 2. inclusive prefix scan of the flags (Hillis-Steele, in shared memory)
+        s_flag[tid] = flag;
+        __syncthreads();
+        for (int offset = 1; offset < BLOCK_SIZE; offset *= 2) {
+            int add = (tid >= offset) ? s_flag[tid - offset] : 0;
+            __syncthreads();            // everyone has read before anyone writes
+            s_flag[tid] += add;
+            __syncthreads();            // everyone has written before the next read
+        }
+        int count = s_flag[BLOCK_SIZE - 1];     // overlapping circles in this batch
+        if (flag) {
+            int slot = s_flag[tid] - 1;         // my place in index order
+            s_idx[slot] = c;
+            s_pos[slot] = p;
+        }
+        __syncthreads();
+
+        // 3. shade my own pixel with the compacted circles, in index order
+        if (inImage) {
+            for (int j = 0; j < count; j++)
+                shadePixel(s_idx[j], pixelCenter, s_pos[j], &color);
+        }
+        __syncthreads();                // before the next batch overwrites shared memory
+    }
+
+    if (inImage)
+        *imgPtr = color;
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////
@@ -636,10 +678,13 @@ CudaRenderer::advanceAnimation() {
 void
 CudaRenderer::render() {
 
-    // 256 threads per block is a healthy number
-    dim3 blockDim(256, 1);
-    dim3 gridDim((numCircles + blockDim.x - 1) / blockDim.x);
+    dim3 blockDim(TILE, TILE);
+    dim3 gridDim((image->width + TILE - 1) / TILE,
+                 (image->height + TILE - 1) / TILE);
 
-    kernelRenderCircles<<<gridDim, blockDim>>>();
+    kernelRenderTiles<<<gridDim, blockDim>>>();
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess)
+        fprintf(stderr, "CUDA error after kernelRenderTiles: %s\n", cudaGetErrorString(err));
     cudaDeviceSynchronize();
 }
