@@ -436,8 +436,11 @@ __global__ void kernelRenderTiles() {
         if (c < numCircles) {
             p = *(float3*)(&cuConstRendererParams.position[3 * c]);
             float rad = cuConstRendererParams.radius[c];
-            flag = (p.x + rad >= boxL && p.x - rad <= boxR &&
-                    p.y + rad >= boxB && p.y - rad <= boxT) ? 1 : 0;
+            // exact circle-vs-tile test: distance from the circle centre to the
+            // nearest point of the tile box (0 if the centre is inside the box)
+            float dx = fmaxf(fmaxf(boxL - p.x, p.x - boxR), 0.f);
+            float dy = fmaxf(fmaxf(boxB - p.y, p.y - boxT), 0.f);
+            flag = (dx * dx + dy * dy <= rad * rad) ? 1 : 0;
         }
 
         // 2. inclusive prefix scan of the flags (Hillis-Steele, in shared memory)
